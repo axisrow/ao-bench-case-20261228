@@ -1,0 +1,980 @@
+// Package modelcatalog normalizes the heterogeneous model-list surfaces
+// exposed by supported agent CLIs.
+package modelcatalog
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/opencodev2"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
+	"github.com/aoagents/agent-orchestrator/backend/pkg/agentcreds"
+)
+
+const (
+	// Model-list commands may initialize provider registries or refresh remote
+	// metadata before printing their catalog. Kilo Code and OpenCode can exceed
+	// eight seconds on a normal warm installation, so keep one consistent,
+	// bounded allowance for every command-backed adapter.
+	commandTimeout = 20 * time.Second
+
+	// Give short-lived descendants time to release stdout/stderr after the
+	// parent exits, while bounding the extra wait for a stuck output pipe.
+	commandOutputWait = 5 * time.Second
+)
+
+type commandSpec struct {
+	args   []string
+	parser func([]byte) ([]ports.AgentModelInfo, error)
+	// retryEmpty reruns a listing that exits cleanly with no output once.
+	// OpenCode 2 prints nothing the first time it runs in a new folder.
+	retryEmpty bool
+}
+
+var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;]*[[:alpha:]]`)
+
+var commandSpecs = map[string]commandSpec{
+	// `models` alone, never `--pure models`: `--pure` (skip external plugins) is
+	// a global flag whose acceptance varies across opencode builds — a binary that
+	// does not take it globally aborts with "Unrecognized flag: --pure in command
+	// opencode" and empties the picker. The `models` subcommand is the stable
+	// contract every opencode ships; dropping the flag lists an identical catalog
+	// (and still honors the provider-presence env used for cloud scoping) without
+	// betting on a flag that can be rejected.
+	"opencode-v2": {args: []string{"models"}, parser: parseProviderIDLines, retryEmpty: true},
+	"agy":         {args: []string{"models"}, parser: parseAgyModels},
+	"pi":          {args: []string{"--list-models"}, parser: parsePiModels},
+	"omp":         {args: []string{"models", "--json"}, parser: parseJSONModels},
+}
+
+// Accepts reports whether model may launch agentID. It rejects a model only
+// when AO owns a complete static catalog that does not list it; dynamic
+// catalogs and direct-entry agents defer validation to the agent at launch.
+func Accepts(agentID, model string) bool {
+	if strings.TrimSpace(model) == "" {
+		return true
+	}
+	catalog := Base(agentID)
+	if catalog.AllowCustom || len(catalog.Models) == 0 {
+		return true
+	}
+	for _, item := range catalog.Models {
+		if strings.EqualFold(item.ID, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// Base returns the picker behavior AO can provide without executing a CLI.
+func Base(agentID string) ports.AgentModelCatalog {
+	now := time.Now().UTC()
+	entryMode := customModelEntryMode(agentID)
+	if hasDiscoverySource(agentID) {
+		return ports.AgentModelCatalog{
+			AgentID:          agentID,
+			SelectionMode:    ports.ModelSelectionCatalog,
+			Models:           []ports.AgentModelInfo{},
+			CustomModelEntry: entryMode,
+			AllowCustom:      entryMode == ports.CustomModelEntryDirect,
+			Source:           "cli",
+			FetchedAt:        now,
+		}
+	}
+	return Manual(agentID)
+}
+
+// Manual returns the capability-aware fallback used when an adapter has no
+// reliable catalog or discovery fails before AO has a successful cache.
+func Manual(agentID string) ports.AgentModelCatalog {
+	entryMode := customModelEntryMode(agentID)
+	selectionMode := ports.ModelSelectionCatalog
+	if entryMode == ports.CustomModelEntryDirect {
+		selectionMode = ports.ModelSelectionText
+	}
+	return ports.AgentModelCatalog{
+		AgentID:          agentID,
+		SelectionMode:    selectionMode,
+		Models:           []ports.AgentModelInfo{},
+		CustomModelEntry: entryMode,
+		AllowCustom:      entryMode == ports.CustomModelEntryDirect,
+		Source:           "manual",
+		FetchedAt:        time.Now().UTC(),
+	}
+}
+
+// customModelEntryMode is stable adapter capability policy. Model names and
+// availability remain agent-owned and are never listed here.
+func customModelEntryMode(agentID string) ports.CustomModelEntryMode {
+	switch agentID {
+	case "claude-code", "codex", "opencode-v2":
+		return ports.CustomModelEntryDirect
+	case "pi":
+		return ports.CustomModelEntryConfigured
+	default:
+		return ports.CustomModelEntryNone
+	}
+}
+
+// Discoverer implements the model-discovery port for production daemon wiring.
+type Discoverer struct {
+	CodexModels       CodexModelListFunc
+	ACPOptions        map[string]ACPOptionListFunc
+	ClaudeModels      ClaudeModelListFunc
+	ClaudeFingerprint ClaudeFingerprintFunc
+}
+
+// CodexModelListFunc obtains Codex's account-scoped app-server catalog without
+// opening a provider thread.
+type CodexModelListFunc func(context.Context, ports.AgentModelDiscoveryRequest) ([]ports.ChatModel, error)
+
+// ACPOptionListFunc obtains a harness's provider-owned model choices from the
+// ACP configuration catalog advertised by session/new. It is keyed by harness
+// id because each agent reaches that catalog through its own command line, and
+// the value a session accepts is exactly the value the catalog advertised.
+type ACPOptionListFunc func(context.Context, ports.AgentModelDiscoveryRequest) ([]ports.ChatConfigOption, error)
+
+// ClaudeModelListFunc obtains the Claude model IDs the configured provider
+// actually serves, in that provider's own ID format. It returns an error
+// whenever the provider could not be asked; the service then retains its
+// matching cached catalog instead of replacing it with guessed models.
+type ClaudeModelListFunc func(context.Context, ports.AgentModelDiscoveryRequest) ([]ports.AgentModelInfo, error)
+
+// ClaudeFingerprintFunc supplies account/provider identity that is not present
+// in settings files, such as subscription credentials and apiProvider.
+type ClaudeFingerprintFunc func(context.Context, ports.AgentModelDiscoveryRequest) string
+
+// Discover uses the agent-owned model surface configured for this adapter.
+func (d Discoverer) Discover(ctx context.Context, request ports.AgentModelDiscoveryRequest) (ports.AgentModelCatalog, error) {
+	catalog, err := d.discover(ctx, request)
+	if err == nil {
+		markConfiguredProviders(ctx, &catalog, request)
+	}
+	return catalog, err
+}
+
+func (d Discoverer) discover(ctx context.Context, request ports.AgentModelDiscoveryRequest) (ports.AgentModelCatalog, error) {
+	if request.AgentID == "claude-code" {
+		return discoverClaudeCatalog(ctx, request, d.ClaudeModels)
+	}
+	if request.AgentID == "codex" {
+		return discoverCodexCatalog(ctx, request, d.CodexModels)
+	}
+	if list := d.ACPOptions[request.AgentID]; list != nil {
+		// A harness whose only source is ACP has nothing to fall back to: the
+		// generic path below has no command for it, so it would answer with an
+		// empty catalog and no error. The caller records that as a successful
+		// discovery, which parks the catalog until the next calendar day and
+		// never runs the retry ladder — so an ACP session that merely needed a
+		// workspace looks like a harness with no models. Report the failure.
+		return discoverACPOptionCatalog(ctx, request, list)
+	}
+	env := request.Env
+	if request.AgentID == "opencode-v2" {
+		dataHome, err := opencodev2.DataHome(ctx)
+		if err != nil {
+			return ports.AgentModelCatalog{}, fmt.Errorf("opencode-v2 model catalog: prepare data home: %w", err)
+		}
+		env = make(map[string]string, len(request.Env)+1)
+		for key, value := range request.Env {
+			env[key] = value
+		}
+		env["XDG_DATA_HOME"] = dataHome
+	}
+	return discoverCommandCatalog(ctx, request.AgentID, request.Binary, request.WorkingDir, env, request.CredentialType == "")
+}
+
+// modelDiscoveryPresenceValue is a non-secret placeholder historically written
+// to a provider key so the opencode catalog included that provider when listing
+// models. Discovery no longer writes it; the value stays reserved so cached
+// catalogs and stored fingerprints never mistake a placeholder for a real
+// credential.
+const modelDiscoveryPresenceValue = "ao-model-discovery-presence"
+
+// discoverClaudeCatalog reports only provider-discovered models. Errors leave
+// the shared service to retain the matching cached catalog or allow manual
+// entry when no successful catalog has been saved yet.
+func discoverClaudeCatalog(
+	ctx context.Context,
+	request ports.AgentModelDiscoveryRequest,
+	list ClaudeModelListFunc,
+) (ports.AgentModelCatalog, error) {
+	base := Manual(request.AgentID)
+	if list == nil {
+		return base, errors.New("claude-code model discovery is unavailable")
+	}
+	models, err := list(ctx, request)
+	if err != nil {
+		return base, fmt.Errorf("claude-code model discovery: %w", err)
+	}
+	normalized := SeedEfforts(normalize(models))
+	if len(normalized) == 0 {
+		return base, errors.New("claude-code model discovery returned no models")
+	}
+	settings := agentcreds.ResolveClaudeSettings(ctx, request.WorkingDir, request.Env, agentcreds.ResolveOptions{})
+	// An explicitly configured alias may accompany the provider's concrete
+	// models; use the discovered catalog to resolve its display version.
+	base.Models = LabelClaudeAliasVersions(applyClaudeConfiguredDefault(normalized, settings.Model), normalized)
+	base.SelectionMode = ports.ModelSelectionCatalog
+	base.Source = "provider"
+	return base, nil
+}
+
+// effortSeedsVersion feeds the claude-code discovery fingerprint so catalogs
+// cached before a seed change refresh instead of staying dark. Var only so a
+// test can prove the fingerprint moves with it; treat it as const.
+var effortSeedsVersion = "2"
+
+// gatewayEffortSeeds records the reasoning levels known for common
+// Anthropic-compatible gateway model families. Gateways omit
+// capabilities.effort from their model lists entirely (z.ai probed
+// 2026-10-01: only id/created/owned_by come back), so their models arrive
+// unannotated even though they accept reasoning levels and the backend
+// plumbs --effort end to end. Advertised efforts always win; a seed fills
+// only the empty case, and a wrong guess is corrected by a per-model
+// override (service layer) rather than a string rule.
+var gatewayEffortSeeds = []struct {
+	prefix  string
+	efforts []string
+	def     string
+}{
+	// glm-: z.ai docs (glm-5.3, read 2026-10-01) list low/high/max with max as
+	// the coding default; medium is not advertised but is kept so sessions or
+	// roles already pinned to it stay valid (the gateway snaps it), and xhigh
+	// is accepted by Claude Code-compatible layers as an alias for max.
+	{"glm-", []string{"low", "medium", "high", "xhigh", "max"}, "max"},
+	{"deepseek-", []string{"low", "medium", "high"}, "medium"},
+	{"qwen", []string{"low", "medium", "high"}, "medium"},
+}
+
+// SeedEfforts annotates models whose provider did not advertise efforts with
+// the levels known for their family. Models that already carry efforts — or
+// that match no family — come back unchanged.
+func SeedEfforts(models []ports.AgentModelInfo) []ports.AgentModelInfo {
+	for i := range models {
+		if len(models[i].Efforts) > 0 {
+			continue
+		}
+		for _, seed := range gatewayEffortSeeds {
+			if strings.HasPrefix(strings.ToLower(models[i].ID), seed.prefix) {
+				models[i].Efforts = append([]string(nil), seed.efforts...)
+				models[i].DefaultEffort = seed.def
+				models[i].EffortsSeeded = true
+				break
+			}
+		}
+	}
+	return models
+}
+
+func applyClaudeConfiguredDefault(models []ports.AgentModelInfo, configured string) []ports.AgentModelInfo {
+	if configured == "" {
+		return models
+	}
+	matched := false
+	for i := range models {
+		models[i].IsDefault = strings.EqualFold(models[i].ID, configured)
+		matched = matched || models[i].IsDefault
+	}
+	if !matched {
+		// Preserve the user's explicit default, including custom aliases and
+		// pinned snapshots. Its display version comes from the provider list.
+		models = append(models, ports.AgentModelInfo{ID: configured, Label: configured, IsDefault: true})
+	}
+	return models
+}
+
+// CatalogFingerprint returns a stable fingerprint of the discovery inputs: the
+// installed agent binary plus the configuration this adapter reads to build the
+// catalog. Folding configuration in is what lets a settings edit invalidate a
+// cached catalog, since the binary alone does not change when settings do.
+func (d Discoverer) CatalogFingerprint(ctx context.Context, request ports.AgentModelDiscoveryRequest) string {
+	fingerprint := CatalogFingerprint(ctx, request.AgentID, request.Binary, request.WorkingDir, request.Env)
+	if request.CredentialType == "" && hasLocalProviderCatalog(request.AgentID) {
+		// Replace older task-only snapshots through the normal background refresh.
+		return fingerprint + ":shared-providers-v1"
+	}
+	if request.AgentID != "claude-code" || d.ClaudeFingerprint == nil {
+		return fingerprint
+	}
+	extra := d.ClaudeFingerprint(ctx, request)
+	// Snapshots from before context aliases kept their window label ("opus[1m]"
+	// read "Opus 5.5", a twin of the plain model) are replaced on the next read.
+	hash := sha256.Sum256([]byte(fingerprint + "\x00" + extra + "\x00alias-context-v1"))
+	return fmt.Sprintf("%x", hash[:8])
+}
+
+// Manual returns the manual-entry fallback catalog for an agent.
+func (Discoverer) Manual(agentID string) ports.AgentModelCatalog { return Manual(agentID) }
+
+// discoverCommandCatalog combines native output and local provider metadata.
+// Credential-scoped cloud discovery excludes the device-local catalogs.
+func discoverCommandCatalog(ctx context.Context, agentID, binary, workingDir string, env map[string]string, includeLocal bool) (ports.AgentModelCatalog, error) {
+	base := Base(agentID)
+	spec, ok := commandSpecs[agentID]
+	if !ok {
+		return base, nil
+	}
+	if strings.TrimSpace(binary) == "" {
+		return base, errors.New("agent binary is not installed")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	cmd := modelCommand(runCtx, binary, spec.args, workingDir, env)
+	output, err := cmd.CombinedOutput()
+	if err == nil && spec.retryEmpty && len(bytes.TrimSpace(output)) == 0 {
+		cancel()
+		runCtx, cancel = context.WithTimeout(ctx, commandTimeout)
+		defer cancel()
+		output, err = modelCommand(runCtx, binary, spec.args, workingDir, env).CombinedOutput()
+	}
+	if err != nil {
+		return base, modelDiscoveryError(runCtx, agentID, err, output)
+	}
+	models, err := spec.parser(output)
+	if err != nil {
+		return base, fmt.Errorf("%s model discovery: %w", agentID, err)
+	}
+	base.Providers = reportedJSONProviders(output)
+	if includeLocal {
+		reported := localProviderCatalog(runCtx, agentID, binary, workingDir, env)
+		models = append(models, reported.Models...)
+		base.Providers = append(base.Providers, reported.Providers...)
+	}
+	models = normalize(models)
+	if len(models) == 0 && len(base.Providers) == 0 {
+		return base, fmt.Errorf("%s model discovery returned no models", agentID)
+	}
+	models = applyConfiguredDefault(models, configuredDefaultModel(agentID, env))
+	base.Models = models
+	base.Source = "cli"
+	base.FetchedAt = time.Now().UTC()
+	return base, nil
+}
+
+func discoverCodexCatalog(ctx context.Context, request ports.AgentModelDiscoveryRequest, list CodexModelListFunc) (ports.AgentModelCatalog, error) {
+	base := Base(request.AgentID)
+	if list == nil {
+		return base, errors.New("codex app-server model discovery is unavailable")
+	}
+	models, err := list(ctx, request)
+	if err != nil {
+		return base, fmt.Errorf("codex model discovery: %w", err)
+	}
+	normalized := make([]ports.AgentModelInfo, 0, len(models))
+	for _, item := range models {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			continue
+		}
+		label := strings.TrimSpace(item.DisplayName)
+		if label == "" {
+			label = id
+		}
+		provider := ""
+		if prefix, _, ok := strings.Cut(id, "/"); ok {
+			provider = prefix
+		}
+		normalized = append(normalized, ports.AgentModelInfo{
+			ID: id, Label: label, Provider: provider, IsDefault: item.Default,
+			Efforts: append([]string(nil), item.Efforts...), DefaultEffort: item.DefaultEffort,
+			Inputs: modelInputs(item.Inputs),
+		})
+	}
+	if len(normalized) == 0 {
+		return base, errors.New("codex model discovery returned no models")
+	}
+	base.Models = sortNewestFirst(normalize(normalized))
+	base.Source = "cli"
+	base.FetchedAt = time.Now().UTC()
+	return base, nil
+}
+
+var modelVersionPattern = regexp.MustCompile(`\d+(?:\.\d+)*`)
+
+// sortNewestFirst orders models by the first version number in their label
+// (then ID), highest first, so the latest release leads the picker. Models
+// sharing a version keep base-before-variant order ("Sol 6" before
+// "Sol 6 Astra"); unversioned models sort last, alphabetically.
+func sortNewestFirst(models []ports.AgentModelInfo) []ports.AgentModelInfo {
+	versions := make(map[string][]int, len(models))
+	for _, item := range models {
+		versions[item.ID] = modelVersion(item)
+	}
+	sort.SliceStable(models, func(i, j int) bool {
+		if cmp := compareVersions(versions[models[i].ID], versions[models[j].ID]); cmp != 0 {
+			return cmp > 0
+		}
+		return strings.ToLower(models[i].Label) < strings.ToLower(models[j].Label)
+	})
+	return models
+}
+
+func modelVersion(item ports.AgentModelInfo) []int {
+	for _, source := range []string{item.Label, item.ID} {
+		match := modelVersionPattern.FindString(source)
+		if match == "" {
+			continue
+		}
+		parts := strings.Split(match, ".")
+		version := make([]int, 0, len(parts))
+		for _, part := range parts {
+			n, err := strconv.Atoi(part)
+			if err != nil {
+				break
+			}
+			version = append(version, n)
+		}
+		return version
+	}
+	return nil
+}
+
+// compareVersions returns >0 when a is newer than b. Missing components count
+// as zero, and any version outranks none.
+func compareVersions(a, b []int) int {
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) - len(b)
+	}
+	for index := 0; index < max(len(a), len(b)); index++ {
+		var left, right int
+		if index < len(a) {
+			left = a[index]
+		}
+		if index < len(b) {
+			right = b[index]
+		}
+		if left != right {
+			return left - right
+		}
+	}
+	return 0
+}
+
+func discoverACPOptionCatalog(
+	ctx context.Context,
+	request ports.AgentModelDiscoveryRequest,
+	list ACPOptionListFunc,
+) (ports.AgentModelCatalog, error) {
+	base := Base(request.AgentID)
+	options, err := list(ctx, request)
+	if err != nil {
+		return base, fmt.Errorf("%s ACP model discovery: %w", request.AgentID, err)
+	}
+	var models []ports.AgentModelInfo
+	for _, option := range options {
+		if option.Type != ports.ChatConfigOptionSelect ||
+			(option.Category != "model" && option.ID != "model") {
+			continue
+		}
+		for _, choice := range option.Choices {
+			id := strings.TrimSpace(choice.Value)
+			if id == "" {
+				continue
+			}
+			label := strings.TrimSpace(choice.Name)
+			if label == "" {
+				label = id
+			}
+			provider := strings.TrimSpace(choice.Group)
+			if provider == "" {
+				if prefix, _, ok := strings.Cut(id, "/"); ok {
+					provider = prefix
+				}
+			}
+			models = append(models, ports.AgentModelInfo{
+				ID: id, Label: label, Provider: provider,
+				IsDefault: id == strings.TrimSpace(option.Current.Select),
+			})
+		}
+	}
+	models = normalize(models)
+	if len(models) == 0 {
+		return base, fmt.Errorf("%s ACP model discovery returned no models", request.AgentID)
+	}
+	base.Models = models
+	base.Source = "acp"
+	base.FetchedAt = time.Now().UTC()
+	return base, nil
+}
+
+func hasDiscoverySource(agentID string) bool {
+	switch agentID {
+	// Harnesses whose catalog comes from a daemon-injected surface rather than a
+	// command spec: Codex's app-server and Claude's provider probe.
+	case "claude-code", "codex":
+		return true
+	}
+	_, hasCommand := commandSpecs[agentID]
+	return hasCommand
+}
+
+func modelCommand(ctx context.Context, binary string, args []string, workingDir string, env map[string]string) *exec.Cmd {
+	cmd := aoprocess.CommandContext(ctx, binary, args...) //nolint:gosec // binary is adapter-resolved, args are static
+	cmd.WaitDelay = commandOutputWait
+	if strings.TrimSpace(workingDir) != "" {
+		cmd.Dir = workingDir
+	}
+	cmd.Env = mergedEnvironment(os.Environ(), env)
+	return cmd
+}
+
+func mergedEnvironment(base []string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	keys := make([]string, 0, len(overrides))
+	for key := range overrides {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(base)+len(keys))
+	for _, item := range base {
+		key, _, _ := strings.Cut(item, "=")
+		if _, replaced := overrides[key]; !replaced {
+			out = append(out, item)
+		}
+	}
+	for _, key := range keys {
+		out = append(out, key+"="+overrides[key])
+	}
+	return out
+}
+
+// modelDiscoveryPipeError keeps command diagnostics available through Unwrap
+// while Error supplies the warning shown by model-picker API clients.
+type modelDiscoveryPipeError struct {
+	agentID string
+	cause   error
+}
+
+func (e modelDiscoveryPipeError) Error() string {
+	return fmt.Sprintf("Could not load %s models: a background process kept the agent's output open after the command exited. Retry model refresh; if it keeps failing, restart or update the agent CLI.", e.agentID)
+}
+
+func (e modelDiscoveryPipeError) Unwrap() error { return e.cause }
+
+func modelDiscoveryError(runCtx context.Context, agentID string, commandErr error, output []byte) error {
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%s model discovery timed out after %s", agentID, commandTimeout)
+	}
+	if errors.Is(runCtx.Err(), context.Canceled) {
+		return fmt.Errorf("%s model discovery canceled: %w", agentID, context.Canceled)
+	}
+	// A CLI's own stderr is the only place it explains a non-zero exit (a bad
+	// config, a missing provider, a parse failure). Discarding it turns every
+	// failure into an opaque "exit status 1"; surfacing a bounded tail makes the
+	// cause visible in the cached RefreshError and the logs.
+	diagnostic := fmt.Errorf("%s model discovery: %w", agentID, commandErr)
+	if detail := discoveryErrorDetail(output); detail != "" {
+		diagnostic = fmt.Errorf("%w: %s", diagnostic, detail)
+	}
+	if errors.Is(commandErr, exec.ErrWaitDelay) {
+		return modelDiscoveryPipeError{agentID: agentID, cause: diagnostic}
+	}
+	return diagnostic
+}
+
+// discoveryErrorDetailMax bounds how much command output a discovery error
+// carries — enough to show the CLI's explanation without letting a chatty tool
+// flood the error string or the logs.
+const discoveryErrorDetailMax = 500
+
+// discoveryErrorDetail returns a bounded, single-line, ANSI-stripped tail of a
+// failed model command's combined output. The tail is where a CLI's error
+// summary lands after any progress noise; whitespace is collapsed so the result
+// is a single log-friendly line.
+func discoveryErrorDetail(output []byte) string {
+	cleaned := strings.Join(strings.Fields(ansiPattern.ReplaceAllString(string(output), "")), " ")
+	if cleaned == "" {
+		return ""
+	}
+	if runes := []rune(cleaned); len(runes) > discoveryErrorDetailMax {
+		cleaned = "…" + string(runes[len(runes)-discoveryErrorDetailMax:])
+	}
+	return cleaned
+}
+
+// BinaryVersion returns a short non-sensitive executable-metadata fingerprint
+// for cache invalidation. It deliberately does not start the agent: statting
+// the resolved executable keeps cache validation fast and side-effect free.
+func BinaryVersion(ctx context.Context, binary string) string {
+	if ctx.Err() != nil || strings.TrimSpace(binary) == "" {
+		return ""
+	}
+	resolved, err := exec.LookPath(binary)
+	if err != nil {
+		return ""
+	}
+	if evaluated, evalErr := filepath.EvalSymlinks(resolved); evalErr == nil {
+		resolved = evaluated
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(resolved))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(strconv.FormatInt(info.Size(), 10)))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(strconv.FormatInt(info.ModTime().UnixNano(), 10)))
+	return fmt.Sprintf("%x", hash.Sum(nil)[:8])
+}
+
+// catalogSchemaVersions invalidates snapshots when an adapter's catalog format
+// changes independently of its installed executable or configuration.
+var catalogSchemaVersions = map[string]string{}
+
+// CatalogFingerprint hashes every stable discovery input for an agent: the
+// resolved executable plus the configuration and credentials its discovery
+// reads. Only the digest is returned or persisted.
+func CatalogFingerprint(ctx context.Context, agentID, binary, workingDir string, env map[string]string) string {
+	binaryVersion := BinaryVersion(ctx, binary)
+	if version := catalogSchemaVersions[agentID]; version != "" {
+		binaryVersion += ";" + version
+	}
+	config := discoveryConfigInputs(ctx, agentID, workingDir, env)
+	// Refresh pre-provider catalogs after upgrading and when observed credential
+	// presence changes. The fingerprint includes names only, never key material.
+	switch agentID {
+	case "opencode-v2", "pi", "omp":
+		config += ";providers-v2=" + strings.Join(configuredProviders(ctx, agentID, env), ",") + providerCatalogFingerprint(agentID, env)
+	}
+	if config == "" {
+		// Keep the executable-only fingerprint byte-identical to what earlier
+		// daemons wrote, so upgrading does not invalidate every cached catalog.
+		return binaryVersion
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(binaryVersion))
+	_, _ = hash.Write([]byte{0})
+	_, _ = hash.Write([]byte(config))
+	return fmt.Sprintf("%x", hash.Sum(nil)[:8])
+}
+
+// discoveryConfigInputs returns the configuration an agent's discovery consults,
+// or "" when the catalog depends on the binary alone.
+func discoveryConfigInputs(ctx context.Context, agentID, workingDir string, env map[string]string) string {
+	if agentID == "claude-code" {
+		return "config=" + claudeCodeDiscoveryFingerprint(ctx, workingDir, env)
+	}
+	// The listed models come from the binary, but which one is the default comes
+	// from the agent's settings, so a changed default must invalidate the cached
+	// catalog. Nothing configured keeps the binary-only fingerprint unchanged.
+	if configured := configuredDefaultModel(agentID, env); configured != "" {
+		return "default=" + configured
+	}
+	return ""
+}
+
+func claudeCodeDiscoveryFingerprint(ctx context.Context, workingDir string, env map[string]string) string {
+	settings := agentcreds.ResolveClaudeSettings(ctx, workingDir, env, agentcreds.ResolveOptions{})
+	hash := sha256.New()
+	// Seeds participate in the fingerprint: bumping or adding them must
+	// invalidate catalogs cached while the gateway data was still absent.
+	_, _ = hash.Write([]byte("effortSeeds\x00" + effortSeedsVersion + "\x00"))
+	_, _ = hash.Write([]byte("model\x00" + settings.Model + "\x00"))
+	keys := make([]string, 0, len(settings.Env))
+	for key := range settings.Env {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		_, _ = hash.Write([]byte(key + "\x00" + settings.Env[key] + "\x00"))
+	}
+	if raw, err := readModelConfig(settings.Env["GOOGLE_APPLICATION_CREDENTIALS"]); err == nil {
+		_, _ = hash.Write(raw)
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)[:8])
+}
+
+// These harnesses' native selector is provider/model. Restrict this parsing to
+// commands with that contract: a slash in other catalogs can be a model namespace.
+func parseProviderIDLines(output []byte) ([]ports.AgentModelInfo, error) {
+	models := parseIDLines(output)
+	for i := range models {
+		splitProviderID(&models[i])
+	}
+	return models, nil
+}
+
+// splitProviderID labels a provider/model selector with its provider and the
+// name after the first slash, reporting whether the ID had both parts.
+func splitProviderID(item *ports.AgentModelInfo) bool {
+	provider, name, ok := strings.Cut(item.ID, "/")
+	if !ok || provider == "" || name == "" {
+		return false
+	}
+	item.Provider, item.Label = provider, name
+	return true
+}
+
+func parseIDLines(output []byte) []ports.AgentModelInfo {
+	text := ansiPattern.ReplaceAllString(string(output), "")
+	var models []ports.AgentModelInfo
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(line, "•*-✓>│├└ "))
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 1 || !looksLikeModelID(fields[0]) {
+			continue
+		}
+		id := strings.Trim(fields[0], "`\"'[](),:")
+		models = append(models, ports.AgentModelInfo{ID: id, Label: id})
+	}
+	return normalize(models)
+}
+
+func parseAgyModels(output []byte) ([]ports.AgentModelInfo, error) {
+	text := ansiPattern.ReplaceAllString(string(output), "")
+	var models []ports.AgentModelInfo
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		id := strings.Trim(fields[0], "`\"'[](),:")
+		if !looksLikeModelID(id) || !strings.ContainsAny(id, "-./:_") {
+			continue
+		}
+		label := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+		if label == "" {
+			label = id
+		}
+		models = append(models, ports.AgentModelInfo{ID: id, Label: label})
+	}
+	return normalize(models), nil
+}
+
+func parsePiModels(output []byte) ([]ports.AgentModelInfo, error) {
+	contextColumn := -1
+	output = []byte(ansiPattern.ReplaceAllString(string(output), ""))
+	var models []ports.AgentModelInfo
+	for _, line := range strings.Split(string(output), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "provider") {
+			contextColumn = -1
+			for i, field := range fields {
+				if strings.EqualFold(field, "context") {
+					contextColumn = i
+				}
+			}
+			continue
+		}
+		if len(fields) < 2 {
+			continue
+		}
+		provider := strings.TrimSpace(fields[0])
+		modelID := strings.TrimSpace(fields[1])
+		// Kimchi prefixes notices with a bracketed tag ("[model-roles]
+		// Warning: ..."); they are not table rows.
+		if strings.HasPrefix(provider, "[") || !looksLikeModelID(provider) || !looksLikeModelID(modelID) {
+			continue
+		}
+		id := provider + "/" + modelID
+		item := ports.AgentModelInfo{ID: id, Label: modelID, Provider: provider}
+		if contextColumn >= 0 && contextColumn < len(fields) {
+			item.ContextWindow = catalogTokenCount(fields[contextColumn])
+		}
+		models = append(models, item)
+	}
+	return normalize(models), nil
+}
+
+func looksLikeModelID(value string) bool {
+	value = strings.Trim(value, "`\"'[](),:")
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case strings.ContainsRune("./:_-@+", r):
+		default:
+			return false
+		}
+	}
+	switch strings.ToLower(value) {
+	case "model", "models", "provider":
+		return false
+	default:
+		return true
+	}
+}
+
+func parseJSONModels(output []byte) ([]ports.AgentModelInfo, error) {
+	var root any
+	if err := json.Unmarshal(output, &root); err != nil {
+		return nil, err
+	}
+	var models []ports.AgentModelInfo
+	var walk func(any, string)
+	walk = func(value any, inheritedProvider string) {
+		switch node := value.(type) {
+		case []any:
+			for _, item := range node {
+				walk(item, inheritedProvider)
+			}
+		case map[string]any:
+			provider := firstString(node, "provider", "providerId", "provider_id")
+			if provider == "" {
+				provider = inheritedProvider
+			}
+			if _, container := node["models"]; container && provider == "" {
+				provider = firstString(node, "id")
+			}
+			id := firstString(node, "selector", "modelId", "model_id", "model_uid", "slug", "model")
+			if id == "" {
+				if _, isProviderContainer := node["models"]; !isProviderContainer {
+					id = firstString(node, "id")
+				}
+			}
+			if id != "" {
+				label := firstString(node, "displayName", "display_name", "model_name", "label", "name")
+				if label == "" {
+					label = id
+				}
+				models = append(models, ports.AgentModelInfo{
+					ID:            id,
+					Label:         label,
+					Provider:      provider,
+					IsDefault:     firstBool(node, "isDefault", "is_default", "default"),
+					ContextWindow: catalogContextWindow(node),
+					Inputs:        catalogInputs(node),
+				})
+			}
+			for key, child := range node {
+				if key == "models" {
+					if modelMap, ok := child.(map[string]any); ok {
+						for alias, item := range modelMap {
+							if modelNode, ok := item.(map[string]any); ok && strings.TrimSpace(alias) != "" && looksLikeModelAliasRecord(modelNode) {
+								modelProvider := firstString(modelNode, "provider", "providerId", "provider_id")
+								if modelProvider == "" {
+									modelProvider = provider
+								}
+								label := firstString(modelNode, "displayName", "display_name", "model_name", "label", "name")
+								if label == "" {
+									label = alias
+								}
+								models = append(models, ports.AgentModelInfo{
+									ID:            strings.TrimSpace(alias),
+									Label:         label,
+									Provider:      modelProvider,
+									IsDefault:     firstBool(modelNode, "isDefault", "is_default", "default"),
+									ContextWindow: catalogContextWindow(modelNode),
+									Inputs:        catalogInputs(modelNode),
+								})
+								continue
+							}
+							walk(item, provider)
+						}
+						continue
+					}
+				}
+				walk(child, provider)
+			}
+		}
+	}
+	walk(root, "")
+	return normalize(models), nil
+}
+
+func looksLikeModelAliasRecord(node map[string]any) bool {
+	if _, isModelContainer := node["models"]; isModelContainer {
+		return false
+	}
+	return firstString(node,
+		"modelId", "model_id", "model_uid", "slug", "model",
+		"provider", "providerId", "provider_id",
+	) != ""
+}
+
+func firstString(node map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := node[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func firstBool(node map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if value, ok := node[key].(bool); ok {
+			return value
+		}
+	}
+	return false
+}
+
+func normalize(models []ports.AgentModelInfo) []ports.AgentModelInfo {
+	byID := make(map[string]ports.AgentModelInfo, len(models))
+	for _, item := range models {
+		item.ID = strings.TrimSpace(item.ID)
+		if item.ID == "" {
+			continue
+		}
+		if strings.TrimSpace(item.Label) == "" {
+			item.Label = item.ID
+		}
+		if strings.HasSuffix(strings.ToLower(item.Label), " (default)") {
+			item.Label = strings.TrimSpace(item.Label[:len(item.Label)-len(" (default)")])
+			item.IsDefault = true
+		} else if strings.EqualFold(item.Label, "default") || strings.EqualFold(item.Label, "default (recommended)") {
+			item.Label = item.ID
+			item.IsDefault = true
+		}
+		if previous, ok := byID[item.ID]; ok {
+			if previous.Label == previous.ID && item.Label != item.ID {
+				previous.Label = item.Label
+			}
+			if previous.Provider == "" {
+				previous.Provider = item.Provider
+			}
+			if previous.ContextWindow == 0 {
+				previous.ContextWindow = item.ContextWindow
+			}
+			if len(previous.Inputs) == 0 {
+				previous.Inputs = item.Inputs
+			}
+			previous.IsDefault = previous.IsDefault || item.IsDefault
+			byID[item.ID] = previous
+			continue
+		}
+		byID[item.ID] = item
+	}
+	out := make([]ports.AgentModelInfo, 0, len(byID))
+	for _, item := range byID {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDefault != out[j].IsDefault {
+			return out[i].IsDefault
+		}
+		left, right := strings.ToLower(out[i].Label), strings.ToLower(out[j].Label)
+		if left != right {
+			return left < right
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}

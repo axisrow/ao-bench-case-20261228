@@ -1,0 +1,165 @@
+package chat
+
+import (
+	"testing"
+
+	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+)
+
+func TestSettingsFromConfigOptionsKeepsClaudeModelAndEffortAcrossRestart(t *testing.T) {
+	settings, changed := settingsFromConfigOptions(domain.HarnessClaudeCode, domain.ConversationSettings{
+		ApprovalMode: domain.PermissionModeBypassPermissions,
+	}, []ports.ChatConfigOption{
+		{ID: "model", Category: "model", Current: ports.ChatConfigOptionValue{Select: "sonnet"}},
+		{ID: "effort", Category: "thought_level", Current: ports.ChatConfigOptionValue{Select: "high"}},
+	})
+	if !changed {
+		t.Fatal("settings should change")
+	}
+	if settings.Model != "sonnet" || settings.ReasoningEffort != "high" || settings.ApprovalMode != domain.PermissionModeBypassPermissions {
+		t.Fatalf("settings = %+v, want model and effort while preserving approval", settings)
+	}
+}
+
+func TestPermissionConfigOptions(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  domain.PermissionMode
+	}{{"manual", domain.PermissionModeDefault}, {"default", domain.PermissionModeDefault}, {"acceptEdits", domain.PermissionModeAcceptEdits}, {"auto", domain.PermissionModeAuto}, {"bypassPermissions", domain.PermissionModeBypassPermissions}, {"dontAsk", ""}, {"plan", ""}, {"custom", ""}} {
+		input := []ports.ChatConfigOption{{ID: "mode", Current: ports.ChatConfigOptionValue{Select: tc.value}, Choices: []ports.ChatConfigOptionChoice{{Value: tc.value}}}}
+		got := permissionConfigOptions(domain.HarnessClaudeCode, input)
+		if got[0].Choices[0].PermissionMode != tc.want {
+			t.Fatalf("%s mapping = %q", tc.value, got[0].Choices[0].PermissionMode)
+		}
+		settings, _ := settingsFromConfigOptions(domain.HarnessClaudeCode, domain.ConversationSettings{ApprovalMode: domain.PermissionModeAuto}, got)
+		want := tc.want
+		if want == "" {
+			want = domain.PermissionModeAuto
+		}
+		if settings.ApprovalMode != want {
+			t.Fatalf("%s settings=%q", tc.value, settings.ApprovalMode)
+		}
+		if input[0].Choices[0].PermissionMode != "" {
+			t.Fatal("mutated provider catalog")
+		}
+		if other := permissionConfigOptions(domain.HarnessOpenCodeV2, input); other[0].Choices[0].PermissionMode != "" {
+			t.Fatal("mapped unknown provider")
+		}
+		input[0].ID = "model"
+		if model := permissionConfigOptions(domain.HarnessClaudeCode, input); model[0].Choices[0].PermissionMode != "" {
+			t.Fatal("mapped model choice")
+		}
+	}
+}
+
+func TestPermissionConfigOptionsLabelsOpenCodeTiers(t *testing.T) {
+	// AO injects these as OpenCode agents; build and plan are OpenCode's own
+	// execution modes and must stay out of the approvals vocabulary.
+	for _, harness := range []domain.AgentHarness{domain.HarnessOpenCodeV2, domain.HarnessOpenCodeV2} {
+		for _, tc := range []struct {
+			value string
+			mode  domain.PermissionMode
+			label string
+		}{
+			{"ao-default", domain.PermissionModeDefault, "Use agent permissions"},
+			{"ao-accept-edits", domain.PermissionModeAcceptEdits, "Accept edits"},
+			{"ao-auto", domain.PermissionModeAuto, "Auto-approve"},
+			{"ao-bypass", domain.PermissionModeBypassPermissions, "Bypass permissions"},
+			{"build", "", "build"},
+			{"plan", "", "plan"},
+		} {
+			t.Run(string(harness)+"/"+tc.value, func(t *testing.T) {
+				input := []ports.ChatConfigOption{{
+					ID:      "mode",
+					Current: ports.ChatConfigOptionValue{Select: tc.value},
+					Choices: []ports.ChatConfigOptionChoice{{Value: tc.value, Name: tc.value}},
+				}}
+				got := permissionConfigOptions(harness, input)
+				if got[0].Choices[0].PermissionMode != tc.mode || got[0].Choices[0].Name != tc.label {
+					t.Fatalf("%s -> (%q, %q), want (%q, %q)",
+						tc.value, got[0].Choices[0].PermissionMode, got[0].Choices[0].Name, tc.mode, tc.label)
+				}
+				settings, _ := settingsFromConfigOptions(
+					harness, domain.ConversationSettings{ApprovalMode: domain.PermissionModeDefault}, got)
+				want := tc.mode
+				if want == "" {
+					want = domain.PermissionModeDefault
+				}
+				if settings.ApprovalMode != want {
+					t.Fatalf("%s settings = %q, want %q", tc.value, settings.ApprovalMode, want)
+				}
+				if input[0].Choices[0].Name != tc.value {
+					t.Fatal("mutated provider catalog")
+				}
+			})
+		}
+	}
+}
+
+func TestPermissionConfigOptionsMapsAgyModesOntoApprovalTiers(t *testing.T) {
+	input := []ports.ChatConfigOption{{
+		ID:      "mode",
+		Current: ports.ChatConfigOptionValue{Select: "yolo"},
+		Choices: []ports.ChatConfigOptionChoice{
+			{Value: "default", Name: "Default"},
+			{Value: "auto_edit", Name: "Auto Edit"},
+			{Value: "yolo", Name: "YOLO"},
+		},
+	}}
+	got := permissionConfigOptions(domain.HarnessAgy, input)
+	want := []struct {
+		mode domain.PermissionMode
+		name string
+	}{
+		{domain.PermissionModeDefault, "Use agent permissions"},
+		{domain.PermissionModeAcceptEdits, "Accept edits"},
+		{domain.PermissionModeAuto, "Auto-approve"},
+	}
+	for i, choice := range got[0].Choices {
+		if choice.PermissionMode != want[i].mode || choice.Name != want[i].name {
+			t.Fatalf("choice %q = (%q, %q), want (%q, %q)", choice.Value, choice.PermissionMode, choice.Name, want[i].mode, want[i].name)
+		}
+	}
+	settings, _ := settingsFromConfigOptions(domain.HarnessAgy, domain.ConversationSettings{}, got)
+	if settings.ApprovalMode != domain.PermissionModeAuto {
+		t.Fatalf("settings approval = %q, want auto for yolo", settings.ApprovalMode)
+	}
+	if input[0].Choices[2].Name != "YOLO" {
+		t.Fatal("mutated provider catalog")
+	}
+}
+
+func TestPermissionConfigOptionsMapsAgyACPModesOntoApprovalTiers(t *testing.T) {
+	got := permissionConfigOptions(domain.HarnessAgy, []ports.ChatConfigOption{{
+		ID:      "mode",
+		Current: ports.ChatConfigOptionValue{Select: "accept-edits"},
+		Choices: []ports.ChatConfigOptionChoice{{Value: "default"}, {Value: "accept-edits"}, {Value: "auto"}, {Value: "plan"}},
+	}})
+	want := []domain.PermissionMode{domain.PermissionModeDefault, domain.PermissionModeAcceptEdits, domain.PermissionModeAuto, ""}
+	for i, choice := range got[0].Choices {
+		if choice.PermissionMode != want[i] {
+			t.Fatalf("choice %q = %q, want %q", choice.Value, choice.PermissionMode, want[i])
+		}
+	}
+	settings, _ := settingsFromConfigOptions(domain.HarnessAgy, domain.ConversationSettings{ApprovalMode: domain.PermissionModeAuto}, got)
+	if settings.ApprovalMode != domain.PermissionModeAuto {
+		t.Fatalf("settings approval = %q, want auto kept over the accept-edits echo", settings.ApprovalMode)
+	}
+}
+
+func TestPermissionConfigOptionsAddsAutoApproveWhenAgyACPHasNoAutoMode(t *testing.T) {
+	got := permissionConfigOptions(domain.HarnessAgy, []ports.ChatConfigOption{{
+		ID:      "mode",
+		Current: ports.ChatConfigOptionValue{Select: "accept-edits"},
+		Choices: []ports.ChatConfigOptionChoice{{Value: "default"}, {Value: "accept-edits"}, {Value: "plan"}},
+	}})
+	last := got[0].Choices[len(got[0].Choices)-1]
+	if len(got[0].Choices) != 4 || last.Value != agyAOApprovalChoice || last.PermissionMode != domain.PermissionModeAuto {
+		t.Fatalf("choices = %+v, want AO's Auto-approve appended", got[0].Choices)
+	}
+	settings, _ := settingsFromConfigOptions(domain.HarnessAgy, domain.ConversationSettings{ApprovalMode: domain.PermissionModeAuto}, got)
+	if settings.ApprovalMode != domain.PermissionModeAuto {
+		t.Fatalf("settings approval = %q, want auto kept over the accept-edits echo", settings.ApprovalMode)
+	}
+}

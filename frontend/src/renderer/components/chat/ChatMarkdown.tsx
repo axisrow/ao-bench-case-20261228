@@ -1,0 +1,670 @@
+/**
+ * Markdown for agent prose.
+ *
+ * Agents write markdown — headings, lists, tables, fenced code — and rendering it
+ * as preformatted text was showing the syntax instead of the structure. `## Plan`
+ * appeared as literal hashes, a table as a wall of pipes, a code block bracketed by
+ * visible backticks.
+ *
+ * Two deliberate choices about what this does NOT do:
+ *
+ *   - Raw HTML is escaped, not rendered. Agent output is only as trustworthy as the
+ *     files it just read, so `rehype-raw` is deliberately absent; markdown-only is
+ *     the whole sanitization story and there is no schema to get wrong, with one
+ *     exception: ```mermaid fences render as diagrams through `MermaidBlock`,
+ *     whose SVG passes through mermaid's strict mode plus DOMPurify with
+ *     active-content tags forbidden. Syntax
+ *     highlighting keeps that property — it renders a token tree as elements
+ *     rather than injecting the highlighter's HTML string.
+ *   - Nothing here re-parses or re-orders content. It renders exactly the text the
+ *     daemon stored, so the rendered form and the record cannot disagree. That is
+ *     also why "copy as markdown" copies the stored text and not a re-serialized
+ *     version of the DOM.
+ *
+ * Streaming is fine unstyled-first: an unclosed fence renders as a plain code
+ * block with partial content, and gains its colours when the closing fence
+ * arrives. See `lib/code-highlight.ts` for why it is not tokenized before then.
+ */
+
+import {
+	createContext,
+	Fragment,
+	memo,
+	useCallback,
+	useContext,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	type MouseEvent as ReactMouseEvent,
+	type ReactNode,
+} from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import Markdown, { defaultUrlTransform, type Components, type Options } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { WrapText } from "lucide-react";
+import { cn } from "../../lib/utils";
+import { isHostLocalWebLink } from "../../lib/loopback";
+import { pageHidden } from "../../lib/page-hidden";
+import { canonicalLanguage } from "../../lib/code-highlight";
+import { fenceOf } from "../../lib/markdown-fence";
+import { EMOJI_GRAPHEME, rehypeStreamFade } from "../../lib/rehype-stream-fade";
+import { artifactLinkForPath, artifactLinkForTarget, findSessionLinks, hasArtifactDirectorySegment, isAoLink, remarkSessionLinks, sessionArtifactPath } from "../../lib/session-links";
+import { useSessionLinkSource } from "../../lib/use-session-link-navigation";
+import type { WorkspaceSummary } from "../../types/workspace";
+import {
+	isPotentialWorkspaceFileLink,
+	isWebLink,
+	openLinkInSystemBrowser,
+	workspaceFilePath,
+} from "../../lib/external-link-policy";
+import { AppLink } from "../AppLink";
+import {
+	explicitWorkspaceFilePath,
+	findWorkspaceFilePath,
+	workspaceFileOpenTarget,
+	workspaceFileReferenceLine,
+} from "../../lib/workspace-file-path";
+import { HighlightedCode } from "./HighlightedCode";
+import { MermaidBlock } from "./MermaidBlock";
+import { CopyButton } from "./CopyButton";
+import { ChatImage, ChatImageGallery, ChatImageLinkScope, isImageOnlyParagraph } from "./ChatImage";
+import "./code-theme.css";
+
+// Activity titles live inside disclosure buttons: keep inline formatting, but
+// unwrap block elements and links so provider text cannot nest interactive UI.
+const TITLE_ELEMENTS = ["code", "em", "strong", "del"];
+const TITLE_COMPONENTS: Components = {
+	code: ({ children }) => <code className="font-mono text-[0.95em]">{children}</code>,
+};
+
+export const ActivityTitle = memo(function ActivityTitle({ text }: { text: string }) {
+	return (
+		<Markdown allowedElements={TITLE_ELEMENTS} unwrapDisallowed components={TITLE_COMPONENTS}>
+			{text}
+		</Markdown>
+	);
+});
+
+/** GitHub-flavoured markdown: tables, strikethrough, task lists, autolinks. */
+const PLUGINS = [remarkGfm, remarkSessionLinks];
+// Reduced motion gets plain text, not a span per character that never animates.
+const prefersReducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+// How long a settled reply keeps its fade spans, so the last characters (and the final
+// flush of buffered text) finish fading in before they are dropped.
+const FADE_SHED_MS = 450;
+
+/**
+ * Whether the prose is still arriving, for the fences inside it.
+ *
+ * A context rather than a prop because `COMPONENTS` has to stay module-level:
+ * rebuilding that map per render would defeat react-markdown's own memoization
+ * and re-parse every message on every poll.
+ */
+const StreamingProse = createContext(false);
+const InsideMarkdownLink = createContext(false);
+const SafeOriginContent = createContext(false);
+const REMOTE_PREVIEW_UNAVAILABLE = "This link points to the remote host. Preview is unavailable on this device.";
+const OpenChatLink = createContext<{
+	sessionId?: string;
+	open?: (url: string) => void;
+	openFile?: (path: string, line?: number) => void;
+	remoteHost?: boolean;
+	sessionLinkHostId?: string;
+	sessionLinkSourceKind?: "cloud";
+	openSession?: (url: string) => void;
+	workspacePaths: string[];
+}>({ workspacePaths: [] });
+const EMPTY_WORKSPACE_PATHS: string[] = [];
+const EMPTY_LINK_WORKSPACES: WorkspaceSummary[] = [];
+/**
+ * The workspaces this chat's session and artifact links resolve against,
+ * read once for the chat, from the first link that asks, and shared by every
+ * link in it. Empty outside a ChatLinkProvider, or without a query client to
+ * read them with.
+ */
+const ChatLinkWorkspaces = createContext<{ workspaces: WorkspaceSummary[]; demand?: () => void }>({ workspaces: EMPTY_LINK_WORKSPACES });
+
+/**
+ * Reads the link workspaces for its ChatLinkProvider. A leaf beside the chat,
+ * not a wrapper around it, so starting the read never remounts the chat.
+ */
+function ChatLinkWorkspacesSource({ hostId, kind, onWorkspaces }: { hostId?: string; kind?: "cloud"; onWorkspaces: (workspaces: WorkspaceSummary[]) => void }) {
+	const { workspaces } = useSessionLinkSource(hostId, kind);
+	// A source with no data answers a fresh [] on every render; one empty list
+	// keeps the provider's re-render from asking again.
+	const shared = workspaces.length === 0 ? EMPTY_LINK_WORKSPACES : workspaces;
+	useLayoutEffect(() => onWorkspaces(shared), [onWorkspaces, shared]);
+	return null;
+}
+
+export function ChatLinkProvider({
+	sessionId,
+	onLinkOpen,
+	onFileOpen,
+	remoteHost,
+	sessionLinkHostId,
+	sessionLinkSourceKind,
+	onSessionLinkOpen,
+	workspacePaths = EMPTY_WORKSPACE_PATHS,
+	children,
+}: {
+	sessionId?: string;
+	onLinkOpen?: (url: string) => void;
+	onFileOpen?: (path: string, line?: number) => void;
+	remoteHost?: boolean;
+	sessionLinkHostId?: string;
+	sessionLinkSourceKind?: "cloud";
+	onSessionLinkOpen?: (url: string) => void;
+	workspacePaths?: string[];
+	children: ReactNode;
+}) {
+	const value = useMemo(
+		() => ({ sessionId, open: onLinkOpen, openFile: onFileOpen, openSession: onSessionLinkOpen, remoteHost, sessionLinkHostId, sessionLinkSourceKind, workspacePaths }),
+		[sessionId, onLinkOpen, onFileOpen, onSessionLinkOpen, remoteHost, sessionLinkHostId, sessionLinkSourceKind, workspacePaths],
+	);
+	// The link workspaces come from queries, read only once something in the
+	// chat asks for them. A render without a query client (an isolated tree)
+	// links nothing to an artifact rather than throwing.
+	const hasQueryClient = useContext(QueryClientContext) !== undefined;
+	const [linkWorkspacesDemanded, setLinkWorkspacesDemanded] = useState(false);
+	const [linkWorkspaces, setLinkWorkspaces] = useState(EMPTY_LINK_WORKSPACES);
+	const demandLinkWorkspaces = useCallback(() => setLinkWorkspacesDemanded(true), []);
+	const linkWorkspacesValue = useMemo(() => ({ workspaces: linkWorkspaces, demand: demandLinkWorkspaces }), [linkWorkspaces, demandLinkWorkspaces]);
+	return <OpenChatLink.Provider value={value}>
+		<ChatLinkWorkspaces.Provider value={linkWorkspacesValue}>{children}</ChatLinkWorkspaces.Provider>
+		{hasQueryClient && linkWorkspacesDemanded
+			? <ChatLinkWorkspacesSource key={`${sessionLinkHostId ?? ""}:${sessionLinkSourceKind ?? ""}`} hostId={sessionLinkHostId} kind={sessionLinkSourceKind} onWorkspaces={setLinkWorkspaces} />
+			: null}
+	</OpenChatLink.Provider>;
+}
+
+function chatUrlTransform(url: string, key: string): string | undefined {
+	// react-markdown correctly strips unknown schemes, but a Windows absolute
+	// path resembles one (C:). Preserve only hrefs that look like local paths;
+	// the click still goes through the workspace-confined preview endpoint.
+	if (isAoLink(url)) return url;
+	if (key === "href" && isPotentialWorkspaceFileLink(url)) return url;
+	return defaultUrlTransform(url);
+}
+
+/**
+ * True while the surrounding chat is rendering its first commit. A stable ref,
+ * not a value, so ending the opening never re-renders every reply.
+ */
+export const ChatOpeningRef = createContext<{ readonly current: boolean }>({ current: false });
+
+export const ChatMarkdown = memo(function ChatMarkdown({
+	text,
+	streaming = false,
+	muted = false,
+	className,
+	safeOrigin = false,
+}: {
+	text: string;
+	streaming?: boolean;
+	/**
+	 * Prose that is not the answer. Reasoning is the case: it reads alongside the
+	 * agent's reply and must not compete with it, so it steps back a tone rather than
+	 * being dimmed with opacity — which would wash out code and links too.
+	 */
+	muted?: boolean;
+	className?: string;
+	safeOrigin?: boolean;
+}) {
+	// Replies opened from history mount settled and never wrap; live ones keep the fade a
+	// beat past the end of the stream.
+	const [fading, setFading] = useState(streaming);
+	if (streaming && !fading) setFading(true);
+	// A reply already on screen when its chat opens (switching to a chat
+	// mid-stream) is not new; only characters that arrive afterwards fade in. A
+	// reply that arrives later fades from its first character. Text that arrives
+	// while the window is hidden is not watched either: its fade could only play
+	// once the reader is back, replaying the whole stretch at once.
+	const chatOpening = useContext(ChatOpeningRef);
+	const [openedOffset] = useState(() => (chatOpening.current ? text.length : 0));
+	const hiddenOffset = useRef(0);
+	if (pageHidden()) hiddenOffset.current = text.length;
+	const settledOffset = Math.max(openedOffset, hiddenOffset.current);
+	const streamingRehype = useMemo<Options["rehypePlugins"]>(() => [[rehypeStreamFade, { settledOffset }]], [settledOffset]);
+	useEffect(() => {
+		if (streaming) return;
+		const timer = setTimeout(() => setFading(false), FADE_SHED_MS);
+		return () => clearTimeout(timer);
+	}, [streaming]);
+
+	return (
+		<StreamingProse.Provider value={streaming}>
+			<SafeOriginContent.Provider value={safeOrigin}>
+			<div
+				className={cn(
+					"chat-md leading-[1.58]",
+					muted ? "text-sm text-muted-foreground" : "text-sm text-foreground",
+					className,
+				)}
+			>
+				<Markdown
+					remarkPlugins={PLUGINS}
+					rehypePlugins={fading && !prefersReducedMotion() ? streamingRehype : undefined}
+					components={COMPONENTS}
+					urlTransform={chatUrlTransform}
+				>
+					{text}
+				</Markdown>
+			</div>
+			</SafeOriginContent.Provider>
+		</StreamingProse.Provider>
+	);
+});
+
+/**
+ * Wrapping is a reading preference, not a property of one block: a fence that
+ * scrolled out of view and back must not silently lose it, and a reader who
+ * turned wrapping on is usually about to want it again — so the last choice seeds
+ * the next block. Deliberately not persisted; reflowing every block of a
+ * conversation on launch because of a choice made days ago is worse than starting
+ * from the readable default.
+ */
+let preferredWrap = false;
+
+/**
+ * A fenced code block: language on the left, quiet actions on the right, its own
+ * scroll.
+ *
+ * The block scrolls rather than wrapping because a wrapped line of code is harder
+ * to read than a scrolled one, and it must never widen the conversation column.
+ * The toggle is there for the case that argument loses — a single 300-character
+ * line, where scrolling means losing the rest of the block.
+ */
+function CodeBlock({ code, language }: { code: string; language?: string }) {
+	const streaming = useContext(StreamingProse);
+	const grammar = canonicalLanguage(language);
+	const [wrap, setWrap] = useState(preferredWrap);
+
+	return (
+		<div
+			className="chat-code group/code my-2.5 overflow-hidden rounded-lg border border-border bg-surface"
+			data-wrap={wrap ? "true" : "false"}
+		>
+			<div className="flex items-center gap-2 border-b border-border bg-raised/40 px-2.5 py-1">
+				<span className="text-caption text-muted-foreground">
+					{language || "text"}
+				</span>
+				{/* Hover-revealed, and focus-revealed so the keyboard can reach it. The
+				    timeline's whole point is that prose dominates; a permanent row of
+				    controls on every fence is the opposite. */}
+				<div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/code:opacity-100">
+					<button
+						type="button"
+						onClick={() => {
+							preferredWrap = !wrap;
+							setWrap(!wrap);
+						}}
+						aria-pressed={wrap}
+						aria-label="Wrap long lines"
+						title="Wrap long lines"
+						className={cn(
+							"flex size-7 items-center justify-center rounded-md transition-[background-color,color,transform] hover:bg-interactive-hover hover:text-foreground",
+							wrap ? "text-accent-strong" : "text-muted-foreground",
+						)}
+					>
+						<WrapText aria-hidden="true" className="size-3" />
+					</button>
+					<CopyButton text={code} label="Copy code" />
+				</div>
+			</div>
+			<pre className="scrollbar-none overflow-x-auto px-3 py-2.5">
+				<code className="font-mono text-xs leading-[1.6] text-foreground">
+					<HighlightedCode code={code} language={grammar} streaming={streaming} />
+				</code>
+			</pre>
+		</div>
+	);
+}
+
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function compactEmoji(children: ReactNode): ReactNode {
+	if (typeof children === "string") {
+		if (!EMOJI_GRAPHEME.test(children)) return children;
+		let last = 0;
+		const parts: ReactNode[] = [];
+		for (const { segment, index } of GRAPHEME_SEGMENTER.segment(children)) {
+			if (!EMOJI_GRAPHEME.test(segment)) continue;
+			if (index > last) parts.push(children.slice(last, index));
+			parts.push(
+				<span key={`${index}-${segment}`} className="chat-md-emoji">
+					{segment}
+				</span>,
+			);
+			last = index + segment.length;
+		}
+		if (last === 0) return children;
+		if (last < children.length) parts.push(children.slice(last));
+		return parts;
+	}
+	if (Array.isArray(children)) {
+		return children.map((child, index) => <Fragment key={index}>{compactEmoji(child)}</Fragment>);
+	}
+	return children;
+}
+
+type MarkdownLinkProps = { href?: string; children?: ReactNode };
+
+function MarkdownLink(props: MarkdownLinkProps) {
+	const { href } = props;
+	// Safe-origin text links only what it wrote as an ao:// link. Mapping its
+	// file links to artifacts first would hand the safe-origin check a link the
+	// text never wrote, so they stay text there. A chat that cannot open an
+	// artifact link keeps the file link it can open.
+	const safeOriginContent = useContext(SafeOriginContent);
+	const { openSession } = useContext(OpenChatLink);
+	return href && !safeOriginContent && openSession && !isWebLink(href) && !isAoLink(href) && hasArtifactDirectorySegment(href)
+		? <ArtifactFileLink {...props} href={href} />
+		: <MarkdownLinkTarget {...props} />;
+}
+
+/**
+ * A link to the file a session artifact was written to (the worker writes it
+ * under .../artifacts/<session>/<path>), opened as that artifact when the
+ * session lists it: the file lives outside the checkout, so the workspace file
+ * view cannot read it.
+ */
+function ArtifactFileLink(props: MarkdownLinkProps & { href: string }) {
+	const artifact = artifactLinkForTarget(props.href, useChatLinkWorkspaces());
+	return artifact
+		? <MarkdownLinkTarget {...props} href={artifact} />
+		: <MarkdownLinkTarget {...props} />;
+}
+
+function MarkdownLinkTarget({ href, children }: MarkdownLinkProps) {
+	const safeOriginContent = useContext(SafeOriginContent);
+	const { sessionId, open: onLinkOpen, openFile: onFileOpen, openSession: onSessionLinkOpen, remoteHost, workspacePaths } = useContext(OpenChatLink);
+	const filePath = href && onFileOpen
+		? workspaceFilePath(href, workspacePaths) ?? findWorkspaceFilePath(href, workspacePaths) ?? explicitWorkspaceFilePath(href)
+		: undefined;
+	const sessionLink = Boolean(href && isAoLink(href));
+	if (safeOriginContent && !sessionLink) return <>{children}</>;
+	// An HTML file opens as a page in the Browser, except one in this session's
+	// artifact directory: the file opener shows it in Artifacts, listed or not.
+	// That file is named by the link's own path, never by a workspace file that
+	// shares its name, and the link's query or fragment is cut while the target
+	// is still encoded, so a name's own "#" or "?" (%23, %3F) stays.
+	const linkedFile = href && sessionId && onFileOpen ? explicitWorkspaceFilePath(href.split(/[?#]/, 1)[0]!) : undefined;
+	const ownArtifact = linkedFile && sessionId && sessionArtifactPath(linkedFile, sessionId) ? linkedFile : undefined;
+	const openInFiles = ownArtifact ?? (filePath && href && !/\.html?$/i.test(filePath) ? workspaceFileOpenTarget(href, filePath) : undefined);
+	if (remoteHost && href && (isHostLocalWebLink(href) || (isPotentialWorkspaceFileLink(href) && !openInFiles))) {
+		return <span className="text-muted-foreground" title={REMOTE_PREVIEW_UNAVAILABLE}>
+			{children}<span className="sr-only"> (remote preview unavailable)</span>
+		</span>;
+	}
+	const browserLink = href ? !sessionLink && (isWebLink(href) || (!remoteHost && (!!filePath || isPotentialWorkspaceFileLink(href)))) : false;
+	return (
+		<AppLink
+			href={href}
+			onBrowserOpen={onLinkOpen}
+			inAppLink={href ? () => browserLink : undefined}
+			filePath={ownArtifact ?? (filePath && href ? workspaceFileOpenTarget(href, filePath) : filePath)}
+			onFileOpen={onFileOpen}
+			onClick={(event) => {
+				if (href && sessionLink) {
+					event.preventDefault();
+					onSessionLinkOpen?.(href);
+					return;
+				}
+				if (openInFiles && onFileOpen) {
+					event.preventDefault();
+					const line = workspaceFileReferenceLine(href ?? "");
+					if (line == null) onFileOpen(openInFiles);
+					else onFileOpen(openInFiles, line);
+					return;
+				}
+				if (href && !browserLink) {
+					event.preventDefault();
+					void openLinkInSystemBrowser(href);
+				}
+			}}
+			target="_blank"
+			rel="noreferrer noopener"
+			className="text-markdown-link underline decoration-markdown-link/45 underline-offset-2 transition-colors hover:text-markdown-link-hover hover:decoration-markdown-link-hover/75"
+		>
+			<ChatImageLinkScope>
+				<InsideMarkdownLink.Provider value>{children}</InsideMarkdownLink.Provider>
+			</ChatImageLinkScope>
+		</AppLink>
+	);
+}
+
+/** Render one safe in-app session or artifact link using the surrounding ChatLinkProvider. */
+export function SessionLabelLink({ href, children }: { href: string; children: ReactNode }) {
+	return <MarkdownLink href={href}>{children}</MarkdownLink>;
+}
+
+function MarkdownImage({ src, alt }: { src?: string | Blob; alt?: string }) {
+	if (useContext(SafeOriginContent)) return <span className="text-muted-foreground">{alt || (typeof src === "string" ? src : "")}</span>;
+	const { remoteHost } = useContext(OpenChatLink);
+	if (remoteHost && typeof src === "string" && isHostLocalWebLink(src)) {
+		return <span className="text-muted-foreground" title={REMOTE_PREVIEW_UNAVAILABLE}>{alt || src}</span>;
+	}
+	return <ChatImage src={src} alt={alt} />;
+}
+
+const ORIGIN_PREVIEW_ELEMENTS = ["a", "br", "code", "del", "em", "img", "strong"];
+const ORIGIN_PREVIEW_COMPONENTS: Components = {
+	a: ({ href, children }) => href && isAoLink(href)
+		? <MarkdownLink href={href}>{children}</MarkdownLink>
+		: <>{children}</>,
+	img: ({ alt }) => <span className="text-muted-foreground">{alt}</span>,
+	code: ({ children }) => <code className="font-mono text-[0.95em] text-markdown-code">{children}</code>,
+};
+
+/**
+ * A collapsed cross-boundary report preview. Inline formatting and canonical
+ * session links remain useful, while block UI, external links, and remote image
+ * fetches stay inert until the reader expands the report.
+ */
+export const OriginPreviewMarkdown = memo(function OriginPreviewMarkdown({ text }: { text: string }) {
+	return (
+		<div className="chat-md whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">
+			<Markdown
+				allowedElements={ORIGIN_PREVIEW_ELEMENTS}
+				unwrapDisallowed
+				remarkPlugins={PLUGINS}
+				components={ORIGIN_PREVIEW_COMPONENTS}
+				urlTransform={chatUrlTransform}
+			>
+				{text}
+			</Markdown>
+		</div>
+	);
+});
+
+/** Linkify canonical session URLs without interpreting any surrounding text as Markdown. */
+export const SessionLinkedText = memo(function SessionLinkedText({ text }: { text: string }) {
+	const links = findSessionLinks(text);
+	if (links.length === 0) return text;
+	const content: ReactNode[] = [];
+	let cursor = 0;
+	for (const link of links) {
+		if (link.start > cursor) content.push(text.slice(cursor, link.start));
+		content.push(
+			<MarkdownLink key={`${link.start}:${link.text}`} href={link.text}>
+				{link.text}
+			</MarkdownLink>,
+		);
+		cursor = link.end;
+	}
+	if (cursor < text.length) content.push(text.slice(cursor));
+	return <>{content}</>;
+});
+
+/**
+ * A mermaid fence with the streaming state it was rendered under.
+ *
+ * A separate component rather than a hook call in the `pre` override because
+ * overrides are not components: hooks are illegal there, and `COMPONENTS`
+ * must stay module-level so react-markdown's memoization survives polling.
+ */
+function MermaidFence({ code }: { code: string }) {
+	const streaming = useContext(StreamingProse);
+	const { open: onLinkOpen, remoteHost } = useContext(OpenChatLink);
+	const blockHostLocalLink = (event: ReactMouseEvent<HTMLDivElement>) => {
+		const href = (event.target as Element).closest?.("a[href]")?.getAttribute("href");
+		if (!href || !isHostLocalWebLink(href)) return;
+		event.preventDefault();
+		event.stopPropagation();
+	};
+	const diagram = <MermaidBlock code={code} streaming={streaming} onLinkOpen={onLinkOpen} />;
+	return remoteHost
+		? <div onClickCapture={blockHostLocalLink} onAuxClickCapture={blockHostLocalLink} onContextMenuCapture={blockHostLocalLink}>{diagram}</div>
+		: diagram;
+}
+
+/** The workspaces this chat's session links resolve against: the local daemon's, a remote host's, or Cloud's. */
+export function useChatLinkWorkspaces(): WorkspaceSummary[] {
+	const { workspaces, demand } = useContext(ChatLinkWorkspaces);
+	// Before paint, so a link already known to name an artifact never shows as a file link first.
+	useLayoutEffect(() => demand?.(), [demand]);
+	return workspaces;
+}
+
+/** Inline code naming a listed session artifact, linked to that artifact. */
+function ArtifactPathCode({ text, children }: { text: string; children: ReactNode }) {
+	const href = artifactLinkForPath(text, useChatLinkWorkspaces());
+	return href ? <MarkdownLink href={href}>{children}</MarkdownLink> : <>{children}</>;
+}
+
+function InlineCode({ children }: { children?: ReactNode }) {
+	const { openFile: onFileOpen, openSession, workspacePaths } = useContext(OpenChatLink);
+	const insideLink = useContext(InsideMarkdownLink);
+	const text = typeof children === "string" ? children : undefined;
+	const filePath = text && onFileOpen ? findWorkspaceFilePath(text, workspacePaths) : undefined;
+	const code = (
+		<code className="rounded bg-surface px-[5px] py-[2px] font-mono text-xs text-markdown-code">
+			{children}
+		</code>
+	);
+	if (insideLink) return code;
+	if (!filePath || !onFileOpen) return text?.includes("/") && openSession ? <ArtifactPathCode text={text}>{code}</ArtifactPathCode> : code;
+	return (
+		<button
+			type="button"
+			onClick={() => {
+				const line = workspaceFileReferenceLine(text ?? "");
+				const target = workspaceFileOpenTarget(text ?? "", filePath);
+				if (line == null) onFileOpen(target);
+				else onFileOpen(target, line);
+			}}
+			aria-label={`Open ${filePath} in Files`}
+			className="inline rounded text-left transition-colors hover:bg-interactive-hover"
+		>
+			{code}
+		</button>
+	);
+}
+
+const COMPONENTS: Components = {
+	// Headings step down in size but stay in the conversation's voice — an agent's
+	// "## Findings" is a paragraph label, not a page title.
+	h1: ({ children }) => (
+		<h3 className="mb-1.5 mt-4 text-subtitle font-semibold leading-snug text-foreground first:mt-0">
+			{children}
+		</h3>
+	),
+	h2: ({ children }) => (
+		<h4 className="mb-1.5 mt-3.5 text-sm font-semibold leading-snug text-foreground first:mt-0">
+			{children}
+		</h4>
+	),
+	h3: ({ children }) => (
+		<h5 className="mb-1 mt-3 text-sm font-semibold leading-snug text-foreground first:mt-0">
+			{children}
+		</h5>
+	),
+	h4: ({ children }) => (
+		<h6 className="mb-1 mt-3 text-xs font-semibold text-muted-foreground first:mt-0">
+			{children}
+		</h6>
+	),
+
+	// A paragraph of nothing but images is a set of pictures, not prose.
+	p: ({ children, node }) =>
+		isImageOnlyParagraph(node) ? (
+			<ChatImageGallery>{children}</ChatImageGallery>
+		) : (
+			<p className="my-2 first:mt-0 last:mb-0">{compactEmoji(children)}</p>
+		),
+
+	ul: ({ children }) => <ul className="my-2 ml-4 list-disc space-y-1 first:mt-0">{children}</ul>,
+	// Keep the source's first number: a reply of "6." is one item numbered 6, not 1.
+	ol: ({ children, start }) => (
+		<ol start={start} className="my-2 ml-4 list-decimal space-y-1 first:mt-0">{children}</ol>
+	),
+	li: ({ children, className }) => (
+		// A task-list item drops its bullet: the checkbox is the marker.
+		<li className={cn("marker:text-muted-foreground", className?.includes("task-list-item") && "list-none")}>
+			{compactEmoji(children)}
+		</li>
+	),
+	// Read-only on purpose. The checkbox reflects what the agent wrote; clicking it
+	// would imply AO could change the agent's plan, which it cannot.
+	input: ({ checked, type }) =>
+		type === "checkbox" ? (
+			<input
+				type="checkbox"
+				checked={Boolean(checked)}
+				readOnly
+				aria-label={checked ? "done" : "not done"}
+				className="mr-1.5 -ml-4 size-3 translate-y-[1px] accent-accent"
+			/>
+		) : null,
+
+	// A fenced block arrives as `pre > code`, with the language — when the agent
+	// gave one — as a class on the inner element. It is claimed here rather than in
+	// `code` because a fence with no language carries no class at all, and matching
+	// on the class alone rendered those as inline code.
+	pre: ({ children }) => {
+		const fence = fenceOf(children);
+		if (!fence) return <>{children}</>;
+		// Mermaid is a diagram, not source: it renders through the sandboxed SVG
+		// path rather than the highlighter. See `MermaidBlock.tsx`.
+		if (fence.language?.toLowerCase() === "mermaid") return <MermaidFence code={fence.code} />;
+		return <CodeBlock code={fence.code} language={fence.language} />;
+	},
+	// Only inline code reaches here; `pre` above takes every fence.
+	code: InlineCode,
+
+	// Wide tables scroll inside their own container so the conversation column
+	// never scrolls sideways.
+	table: ({ children }) => (
+		<div className="my-2.5 overflow-x-auto rounded-lg border border-border">
+			<table className="w-full border-collapse text-xs">{children}</table>
+		</div>
+	),
+	thead: ({ children }) => <thead className="bg-raised/40">{children}</thead>,
+	th: ({ children }) => (
+		<th className="border-b border-border px-2.5 py-1.5 text-left font-medium text-muted-foreground">
+			{compactEmoji(children)}
+		</th>
+	),
+	td: ({ children }) => (
+		<td className="border-b border-border/60 px-2.5 py-1.5 align-top">{compactEmoji(children)}</td>
+	),
+
+	blockquote: ({ children }) => (
+		<blockquote className="my-2.5 border-l-2 border-border-strong pl-3 text-muted-foreground">
+			{children}
+		</blockquote>
+	),
+	hr: () => <hr className="my-3 border-border" />,
+	strong: ({ children }) => <strong className="font-semibold text-foreground">{children}</strong>,
+	del: ({ children }) => <del className="text-muted-foreground">{children}</del>,
+
+	// Match terminal links: a plain HTTP(S) click uses the session's AO Browser;
+	// Cmd/Ctrl- or Option/Alt-click and non-web schemes use the system browser,
+	// and right-click offers the system browser and copying the address.
+	a: MarkdownLink,
+
+	img: MarkdownImage,
+};

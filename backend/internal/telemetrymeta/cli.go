@@ -1,0 +1,206 @@
+package telemetrymeta
+
+import "strings"
+
+// NormalizeCommandPath canonicalizes command paths received from current CLIs
+// and best-effort legacy loopback callers before cost-control classification.
+func NormalizeCommandPath(commandPath string) string {
+	return strings.ToLower(strings.Join(strings.Fields(commandPath), " "))
+}
+
+// IsRoutineInternalCLICommand reports whether a successful CLI invocation is
+// routine desktop/agent plumbing rather than product usage.
+func IsRoutineInternalCLICommand(commandPath string) bool {
+	normalized := NormalizeCommandPath(commandPath)
+	for _, routine := range routineInternalCLICommands {
+		if normalized == routine || strings.HasPrefix(normalized, routine+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+var routineInternalCLICommands = []string{
+	"ao status",
+	"ao session ls",
+	"ao session top",
+	"ao session audit",
+	"ao session get",
+	"ao session agent-switch ls",
+	"ao session handoff",
+	"ao project ls",
+	"ao project get",
+	"ao orchestrator ls",
+	"ao hooks",
+	"ao pty-host",
+	"ao codex-login",
+	"ao claude-login",
+}
+
+// CLIActorType infers the actor for legacy loopback CLI telemetry requests that
+// predate the explicit actor_type field. Unknown actor-less commands are treated
+// as system activity so foreign/local automation cannot inflate DAU by default.
+func CLIActorType(actorType, commandPath string) string {
+	normalized := NormalizeCommandPath(commandPath)
+	if _, ok := legacyActorlessSystemCLICommands[normalized]; ok {
+		return "system"
+	}
+
+	switch actorType {
+	case "agent", "user":
+		return actorType
+	case "system":
+		return "system"
+	}
+
+	if _, ok := legacyActorlessUserCLICommands[normalized]; ok {
+		return "user"
+	}
+	switch normalized {
+	case "ao session agent-switch", "ao session agent-switch ls", "ao session switch-agent":
+		return "user"
+	}
+	if normalized == "ao hooks" || normalized == "ao report" {
+		return "agent"
+	}
+	return "system"
+}
+
+var legacyActorlessSystemCLICommands = map[string]struct{}{
+	"ao agent-process":           {},
+	"ao agent-process supervise": {},
+	"ao chat-host":               {},
+	"ao completion":              {},
+	"ao daemon":                  {},
+	"ao help":                    {},
+	"ao pty-host":                {},
+	// Fork-only headless daemon path (#411), same plumbing family as ao daemon:
+	// launchd and scripts call it, so it must not count as product usage.
+	"ao serve": {},
+	"ao start": {},
+}
+
+var legacyActorlessUserCLICommands = map[string]struct{}{
+	"ao agent":                  {},
+	"ao agent ls":               {},
+	"ao automation":             {},
+	"ao automation create":      {},
+	"ao automation delete":      {},
+	"ao automation get":         {},
+	"ao automation list":        {},
+	"ao automation runs":        {},
+	"ao automation update":      {},
+	"ao browser":                {},
+	"ao browser act":            {},
+	"ao browser check":          {},
+	"ao browser click":          {},
+	"ao browser console":        {},
+	"ao browser dblclick":       {},
+	"ao browser devtools":       {},
+	"ao browser devtools close": {},
+	"ao browser devtools open":  {},
+	"ao browser dialog":         {},
+	"ao browser dialog accept":  {},
+	"ao browser dialog dismiss": {},
+	"ao browser dialog status":  {},
+	"ao browser drag":           {},
+	"ao browser errors":         {},
+	"ao browser fill":           {},
+	"ao browser focus":          {},
+	"ao browser frame":          {},
+	"ao browser get":            {},
+	"ao browser highlight":      {},
+	"ao browser hover":          {},
+	"ao browser network":        {},
+	"ao browser network clear":  {},
+	"ao browser network list":   {},
+	"ao browser network start":  {},
+	"ao browser network status": {},
+	"ao browser network stop":   {},
+	"ao browser open":           {},
+	"ao browser press":          {},
+	"ao browser screenshot":     {},
+	"ao browser scroll":         {},
+	"ao browser scrollintoview": {},
+	"ao browser select":         {},
+	"ao browser snapshot":       {},
+	"ao browser tab":            {},
+	"ao browser tab close":      {},
+	"ao browser tab new":        {},
+	"ao browser tab select":     {},
+	"ao browser status":         {},
+	"ao browser tabs":           {},
+	"ao browser type":           {},
+	"ao browser uncheck":        {},
+	"ao browser unhighlight":    {},
+	"ao browser wait":           {},
+	"ao cue":                    {},
+	"ao cue create":             {},
+	"ao cue list":               {},
+	"ao dev":                    {},
+	"ao dev import-projects":    {},
+	"ao doctor":                 {},
+	"ao import":                 {},
+	"ao launch":                 {},
+	"ao orchestrator":           {},
+	"ao orchestrator done":      {},
+	"ao pr":                     {},
+	"ao pr merge":               {},
+	"ao pr resolve-comments":    {},
+	"ao preview":                {},
+	"ao preview clear":          {},
+	"ao preview start":          {},
+	"ao preview status":         {},
+	"ao preview stop":           {},
+	"ao project":                {},
+	"ao project add":            {},
+	"ao project rm":             {},
+	"ao project set-config":     {},
+	// Fork-only command (ao ps), slotted alphabetically like the user-config
+	// entries below.
+	"ao ps": {},
+	// Fork-only command (ao qa, issue #524), slotted after ao ps.
+	"ao qa":                  {},
+	"ao qa list":             {},
+	"ao qa submit":           {},
+	"ao qa trigger":          {},
+	"ao remote-host":         {},
+	"ao remote-host status":  {},
+	"ao remote-host enable":  {},
+	"ao remote-host disable": {},
+	"ao render":              {},
+	"ao review":              {},
+	"ao review cancel":       {},
+	"ao review ls":           {},
+	// Fork-only command (ao review pr), slotted with the review family.
+	"ao review pr": {},
+	// Fork-only publish-only recovery (issue #402), same family.
+	"ao review publish":      {},
+	"ao review submit":       {},
+	"ao review trigger":      {},
+	"ao send":                {},
+	"ao session":             {},
+	"ao session archive":     {},
+	"ao session claim-pr":    {},
+	"ao session cleanup":     {},
+	"ao session exit-agent":  {},
+	"ao session kill":        {},
+	"ao session rename":      {},
+	"ao session restart-all": {},
+	"ao session respawn":     {},
+	"ao session restore":     {},
+	"ao spawn":               {},
+	"ao stop":                {},
+	"ao user-config":         {},
+	"ao user-config get":     {},
+	"ao user-config set":     {},
+	"ao version":             {},
+
+	// Legacy commands observed in PostHog's current billing-period data.
+	"ao handoff":                   {},
+	"ao session resume-agent":      {},
+	"ao project orchestration get": {},
+	"ao project orchestration set": {},
+	"ao smoke list":                {},
+	"ao smoke set":                 {},
+}

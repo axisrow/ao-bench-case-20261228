@@ -1,0 +1,244 @@
+package domain
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Turn failure sources — who proved the terminal turn ended on an error.
+const (
+	// TurnFailureSourceHook is a StopFailure hook delivery: the provider told
+	// AO the turn failed, naming a class it may not classify further.
+	TurnFailureSourceHook = "hook"
+	// TurnFailureSourceTranscript is the turn journal (native transcript)
+	// proving the turn's boundary record carries an error.
+	TurnFailureSourceTranscript = "transcript"
+)
+
+// Turn-failure diagnostic outcomes. One bounded, read-only read of the turn
+// journal produces exactly one outcome per failure; it never retries.
+const (
+	// TurnDiagIdentified: a status/code was reliably parsed for the failure.
+	TurnDiagIdentified = "identified"
+	// TurnDiagUnknown: the source was read but names no reliable code — the
+	// cause needs user attention.
+	TurnDiagUnknown = "unknown"
+	// TurnDiagUnverified: the source could not be read (absent, unreadable, or
+	// carrying no boundary record) — the failure is reported unverified rather
+	// than inventing a clean or a detailed result.
+	TurnDiagUnverified = "unverified"
+)
+
+// Refusal reasons: what a provider's refusal of a turn (HTTP 429) meant, read
+// only from the provider's own bracketed code or its error-class token.
+const (
+	// TurnRefusalRateLimit: requests arrived too fast (provider code 1302).
+	TurnRefusalRateLimit = "rate_limit"
+	// TurnRefusalUsageLimit: a subscription window is used up (1308).
+	TurnRefusalUsageLimit = "usage_limit"
+	// TurnRefusalModelUnavailable: the plan does not include the model (1311).
+	TurnRefusalModelUnavailable = "model_unavailable"
+	// TurnRefusalUnknown: a 429 whose cause nothing recognized.
+	TurnRefusalUnknown = "unknown"
+)
+
+// TurnFailure is the sanitized record of a terminal turn that ended on an
+// error no known-class classifier recognized. It carries the fact of the
+// failure (At, Source) separately from its cause classification: Class holds
+// only a validated provider class token, Code only a reliably parsed HTTP
+// status. Raw provider messages, prompts, request ids and log excerpts never
+// reach this record.
+type TurnFailure struct {
+	At time.Time `json:"at"`
+	// Source is the evidence origin: hook or transcript.
+	Source string `json:"source"`
+	// Class is the sanitized provider error-class token (e.g. api_error) when
+	// the delivery named one, empty when the event arrived cause-less.
+	Class string `json:"class,omitempty"`
+	// Code is a reliably parsed provider status code, 0 when none.
+	Code int `json:"code,omitempty"`
+	// Status is the diagnostic outcome: identified, unknown, or unverified.
+	Status string `json:"status"`
+	// Reason names what a refused (429) turn meant: rate_limit, usage_limit,
+	// model_unavailable, or unknown. Empty on a failure that was no refusal.
+	Reason string `json:"reason,omitempty"`
+	// ProviderCode is the provider's own error code (e.g. 1308), 0 when none.
+	ProviderCode int `json:"providerCode,omitempty"`
+	// ResetAt is the reset time the provider stated explicitly and that parsed
+	// to a plausible instant. Nil when it stated none or an unusable one.
+	ResetAt *time.Time `json:"resetAt,omitempty"`
+}
+
+// TurnRefusal is the structured cause of a refused turn: the provider's own
+// code, what it means, and the reset time it stated.
+type TurnRefusal struct {
+	Reason       string
+	ProviderCode int
+	ResetAt      *time.Time
+}
+
+// turnRefusalRe reads the provider's bracketed error "[1308][message]": the
+// code and its message. The trailing request-id bracket is never captured.
+var turnRefusalRe = regexp.MustCompile(`\[(\d{4})\]\[([^\[\]]*)\]`)
+
+// turnResetRe reads a reset time the provider stated: "reset at 7am" or
+// "reset at 3pm (America/Los_Angeles)".
+var turnResetRe = regexp.MustCompile(`(?i)\bresets? at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))(?:\s*\(\s*([A-Za-z0-9_+\-/ ]{1,40}?)\s*\))?`)
+
+// turnResetMaxAhead bounds a stated reset time: a clock time names its next
+// occurrence, and no limit window lasts a week.
+const turnResetMaxAhead = 7 * 24 * time.Hour
+
+// ParseTurnRefusal reads the structured cause of a refusal out of a failure's
+// own error details — the text Claude Code prints, "429 · [1308][Usage limit
+// reached for 5 hour. Your limit will reset at 7am][request id]". Only the
+// provider code and a reset time that parsed to a plausible instant survive;
+// the message and the request id never do. A code outside the known three
+// keeps its number and names no reason. A class token naming a limit stands in
+// when the details carry no code.
+func ParseTurnRefusal(details, class string, now time.Time) TurnRefusal {
+	var refusal TurnRefusal
+	details = strings.Join(strings.Fields(details), " ")
+	if m := turnRefusalRe.FindStringSubmatch(details); m != nil {
+		refusal.ProviderCode, _ = strconv.Atoi(m[1])
+		switch refusal.ProviderCode {
+		case 1302:
+			refusal.Reason = TurnRefusalRateLimit
+		case 1308:
+			refusal.Reason, refusal.ResetAt = TurnRefusalUsageLimit, parseTurnReset(m[2], now)
+		case 1311:
+			refusal.Reason = TurnRefusalModelUnavailable
+		}
+	}
+	if refusal.Reason == "" {
+		switch SanitizeTurnFailureClass(class) {
+		case TurnRefusalRateLimit:
+			refusal.Reason = TurnRefusalRateLimit
+		case TurnRefusalUsageLimit:
+			refusal.Reason, refusal.ResetAt = TurnRefusalUsageLimit, parseTurnReset(details, now)
+		}
+	}
+	return refusal
+}
+
+// TurnRefusalReason validates a delivered refusal reason against the known
+// set, falls back to a class token that names a limit, and names an
+// unrecognized 429 for what it is.
+func TurnRefusalReason(delivered, class string, status int) string {
+	switch delivered {
+	case TurnRefusalRateLimit, TurnRefusalUsageLimit, TurnRefusalModelUnavailable:
+		return delivered
+	}
+	switch class = SanitizeTurnFailureClass(class); class {
+	case TurnRefusalRateLimit, TurnRefusalUsageLimit:
+		return class
+	}
+	if status == 429 {
+		return TurnRefusalUnknown
+	}
+	return ""
+}
+
+// TurnResetValid reports whether a stated reset time is usable: strictly after
+// the failure, and inside the longest limit window.
+func TurnResetValid(reset, now time.Time) bool {
+	return reset.After(now) && reset.Sub(now) <= turnResetMaxAhead
+}
+
+// parseTurnReset resolves the clock time the provider stated to an instant.
+// Its zone is the one it named — which must resolve, or be this machine's own
+// — and the result must be a plausible future; anything else is no reset time
+// rather than a guessed one.
+func parseTurnReset(message string, now time.Time) *time.Time {
+	m := turnResetRe.FindStringSubmatch(message)
+	if m == nil {
+		return nil
+	}
+	localName, _ := now.In(time.Local).Zone()
+	loc := time.Local
+	if zone := m[2]; zone != "" && !strings.EqualFold(zone, localName) {
+		loaded, err := time.LoadLocation(zone)
+		if err != nil {
+			return nil
+		}
+		loc = loaded
+	}
+	clock := strings.ToLower(strings.ReplaceAll(m[1], " ", ""))
+	local := now.In(loc)
+	for _, layout := range []string{"3:04pm", "3pm", "15:04"} {
+		t, err := time.Parse(layout, clock)
+		if err != nil {
+			continue
+		}
+		reset := time.Date(local.Year(), local.Month(), local.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+		if !reset.After(now) {
+			reset = reset.AddDate(0, 0, 1)
+		}
+		if !TurnResetValid(reset, now) {
+			return nil
+		}
+		return &reset
+	}
+	return nil
+}
+
+// SameTurn reports whether a recorded failure and an incoming delivery
+// describe the same turn failure, so a duplicate event never reruns the
+// diagnostic or rewrites the record.
+func (f *TurnFailure) SameTurn(in *TurnFailure) bool {
+	if f == nil || in == nil {
+		return false
+	}
+	return f.Source == in.Source && f.At.Equal(in.At)
+}
+
+// turnErrorContextRe parses a status code the provider stated explicitly
+// ("status 429", "HTTP 503", "code: 529").
+var turnErrorContextRe = regexp.MustCompile(`(?i)(?:status(?:\s*code)?|code|http)\D{0,3}(\d{3})`)
+
+// turnErrorBareRe parses a rate-limit status named on its own. Only the two
+// provider rate-limit codes match bare: other three-digit numbers are too
+// likely to be fragments of ids or quoted log text.
+var turnErrorBareRe = regexp.MustCompile(`\b(429|529)\b`)
+
+// ParseTurnErrorStatus extracts a provider status code from a failure's own
+// error details. It reads only explicit statements — a status/code/http
+// prefix, or a bare provider rate-limit code — never free text, quoted error
+// examples, or id fragments. 0 means nothing reliable.
+func ParseTurnErrorStatus(details string) int {
+	for _, re := range []*regexp.Regexp{turnErrorContextRe, turnErrorBareRe} {
+		if m := re.FindStringSubmatch(details); m != nil {
+			code, err := strconv.Atoi(m[1])
+			if err == nil && code >= 400 && code < 600 {
+				return code
+			}
+		}
+	}
+	return 0
+}
+
+// turnFailureClassRe accepts a provider error-class token: a lowercase word
+// with optional digits and underscores, at most 64 characters. Free prose is
+// dropped, never mangled into a token shape — the field would otherwise leak
+// provider text.
+var turnFailureClassRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// SanitizeTurnFailureClass keeps a provider-supplied error-class token when it
+// is already a clean token shape; anything else — free text, ids, overlong
+// values — is dropped. An empty result means no usable class.
+func SanitizeTurnFailureClass(class string) string {
+	clean := strings.ToLower(strings.TrimSpace(class))
+	if !turnFailureClassRe.MatchString(clean) {
+		return ""
+	}
+	return clean
+}
+
+// TurnFailureFreshWindow is how long after a recorded failure a later
+// activity timestamp still counts as the same reading. The failing signal
+// itself stamps Activity.LastActivityAt with the failure's time, so any
+// strictly later hook moves past this window and the stale failure no longer
+// claims the status.
+const TurnFailureFreshWindow = 2 * time.Second
